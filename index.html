@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR Boxing</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0f1a; color: #fff; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  canvas { display: block; }
+  #lobby { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(8, 11, 20, 0.86); z-index: 10; }
+  #card { width: min(92vw, 520px); background: #151b2e; border: 1px solid #2b3555; border-radius: 18px; padding: 28px; box-sizing: border-box; text-align: center; }
+  h1 { margin: 0 0 4px; font-size: 34px; letter-spacing: 2px; }
+  p { color: #aab3cf; margin: 8px 0 18px; line-height: 1.45; }
+  button { font: inherit; font-size: 19px; font-weight: 600; border: 0; border-radius: 12px; padding: 14px 20px; cursor: pointer; color: #fff; width: 100%; margin-top: 10px; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .red { background: #d62828; } .blue { background: #1d6fd6; } .green { background: #1f9d55; } .grey { background: #3a4466; }
+  input[type=text] { font: inherit; font-size: 26px; letter-spacing: 8px; text-transform: uppercase; text-align: center; width: 100%; box-sizing: border-box; padding: 12px; border-radius: 12px; border: 1px solid #3a4466; background: #0d1222; color: #fff; margin-top: 18px; }
+  #code { font-size: 64px; font-weight: 800; letter-spacing: 12px; margin: 6px 0; color: #ffd23f; }
+  #link { font-size: 14px; word-break: break-all; color: #8fb4ff; }
+  #status { min-height: 24px; color: #ffd23f; margin-top: 14px; }
+  label { display: block; margin-top: 16px; color: #aab3cf; font-size: 15px; }
+  .hidden { display: none !important; }
+  #help { position: fixed; left: 0; right: 0; bottom: 10px; text-align: center; color: #cfd6ee; font-size: 14px; pointer-events: none; text-shadow: 0 1px 3px #000; z-index: 5; }
+  hr { border: 0; border-top: 1px solid #2b3555; margin: 20px 0 8px; }
+</style>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="lobby">
+  <div id="card">
+    <h1>VR BOXING</h1>
+    <div id="stepStart">
+      <p>Two players, each with their own headset, anywhere in the world.<br>One creates a match and shares the code. The other joins.</p>
+      <button class="red" id="btnCreate">Create a match</button>
+      <hr>
+      <input type="text" id="joinCode" maxlength="4" placeholder="CODE" autocomplete="off" autocapitalize="characters">
+      <button class="blue" id="btnJoin">Join a match</button>
+      <label><input type="checkbox" id="voice" checked> Voice chat (uses the microphone)</label>
+    </div>
+    <div id="stepRoom" class="hidden">
+      <p id="roomIntro">Give this code to your opponent:</p>
+      <div id="code">----</div>
+      <div id="link"></div>
+      <button class="green" id="btnEnter">Enter the ring</button>
+      <button class="grey" id="btnBack">Leave</button>
+    </div>
+    <div id="status"></div>
+  </div>
+</div>
+<div id="help" class="hidden">Mouse: aim &nbsp;•&nbsp; Left / right click (or F / J): punch &nbsp;•&nbsp; A / D: dodge &nbsp;•&nbsp; R: rematch &nbsp;•&nbsp; Esc: menu</div>
+<audio id="remoteAudio" autoplay playsinline></audio>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ---------------------------------------------------------------- constants
+const PREFIX = 'vrbox-ring-';
+const ROUND_TIME = 90, INTRO_TIME = 5, REST_TIME = 6, ROUNDS = 3;
+const RED = 0xd62828, BLUE = 0x1d6fd6;
+const SPOT = 0.5;                 // each boxer stands this far from the ring centre
+const HEAD_R = 0.115, GLOVE_R = 0.075, TORSO_R = 0.17;
+const Y = new THREE.Vector3(0, 1, 0);
+const $ = id => document.getElementById(id);
+
+// ---------------------------------------------------------------- renderer / scene
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x070a14);
+scene.fog = new THREE.Fog(0x070a14, 9, 26);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 60);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+camera.position.set(0, 1.6, 0);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+scene.add(new THREE.HemisphereLight(0xcfd8ff, 0x20222e, 1.5));
+const sun = new THREE.DirectionalLight(0xffffff, 2.0);
+sun.position.set(2, 6, 3); scene.add(sun);
+
+// ---------------------------------------------------------------- arena
+function buildArena() {
+  // ring mat
+  const c = document.createElement('canvas'); c.width = c.height = 512;
+  const g = c.getContext('2d');
+  g.fillStyle = '#e9edf5'; g.fillRect(0, 0, 512, 512);
+  g.fillStyle = '#2f62a8'; g.fillRect(28, 28, 456, 456);
+  g.strokeStyle = '#fff'; g.lineWidth = 6; g.beginPath(); g.arc(256, 256, 90, 0, 7); g.stroke();
+  g.fillStyle = '#d62828'; g.fillRect(28, 28, 70, 70);       // red corner
+  g.fillStyle = '#12356b'; g.fillRect(414, 414, 70, 70);     // blue corner
+  const matTex = new THREE.CanvasTexture(c); matTex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.Mesh(new THREE.PlaneGeometry(5, 5), new THREE.MeshLambertMaterial({ map: matTex }));
+  mat.rotation.x = -Math.PI / 2; scene.add(mat);
+  // apron and surrounding floor
+  const apron = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.5, 5.6), new THREE.MeshLambertMaterial({ color: 0x1a1f33 }));
+  apron.position.y = -0.26; scene.add(apron);
+  const ground = new THREE.Mesh(new THREE.CircleGeometry(30, 40), new THREE.MeshLambertMaterial({ color: 0x0d101c }));
+  ground.rotation.x = -Math.PI / 2; ground.position.y = -0.5; scene.add(ground);
+  // posts and ropes
+  const postMat = new THREE.MeshLambertMaterial({ color: 0xd9dde8 });
+  const cornerCols = [RED, 0xffffff, BLUE, 0xffffff];
+  [[-2.5, -2.5], [2.5, -2.5], [2.5, 2.5], [-2.5, 2.5]].forEach(([x, z], i) => {
+    const p = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 1.45, 12), postMat);
+    p.position.set(x, 0.72, z); scene.add(p);
+    const pad = new THREE.Mesh(new THREE.BoxGeometry(0.22, 1.0, 0.22), new THREE.MeshLambertMaterial({ color: cornerCols[i] }));
+    pad.position.set(x * 0.97, 0.85, z * 0.97); pad.rotation.y = Math.PI / 4; scene.add(pad);
+  });
+  const ropeCols = [0xd62828, 0xffffff, 0x1d6fd6];
+  [0.45, 0.85, 1.25].forEach((h, i) => {
+    const m = new THREE.MeshLambertMaterial({ color: ropeCols[i] });
+    for (let s = 0; s < 4; s++) {
+      const r = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 5, 8), m);
+      r.rotation.z = Math.PI / 2; r.position.y = h;
+      const holder = new THREE.Group(); holder.add(r);
+      r.position.z = 2.5; holder.rotation.y = s * Math.PI / 2; scene.add(holder);
+    }
+  });
+  // crowd
+  const n = 520, crowd = new THREE.InstancedMesh(new THREE.BoxGeometry(0.45, 0.8, 0.35), new THREE.MeshLambertMaterial(), n);
+  const d = new THREE.Object3D(), col = new THREE.Color();
+  for (let i = 0; i < n; i++) {
+    const row = i % 8, a = Math.random() * Math.PI * 2, rad = 5.5 + row * 1.1 + Math.random() * 0.5;
+    d.position.set(Math.cos(a) * rad, -0.2 + row * 0.42, Math.sin(a) * rad);
+    d.rotation.y = -a + Math.PI / 2; d.updateMatrix(); crowd.setMatrixAt(i, d.matrix);
+    crowd.setColorAt(i, col.setHSL(Math.random(), 0.35, 0.16 + Math.random() * 0.14));
+  }
+  scene.add(crowd);
+  // overhead lights
+  const lampMat = new THREE.MeshBasicMaterial({ color: 0xfff6d8 });
+  for (let i = 0; i < 4; i++) {
+    const l = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.08, 0.5), lampMat);
+    l.position.set(i % 2 ? 1.3 : -1.3, 4.6, i < 2 ? 1.3 : -1.3); scene.add(l);
+  }
+}
+buildArena();
+
+// ---------------------------------------------------------------- scoreboard
+const boardCanvas = document.createElement('canvas'); boardCanvas.width = 1024; boardCanvas.height = 512;
+const bctx = boardCanvas.getContext('2d');
+const boardTex = new THREE.CanvasTexture(boardCanvas); boardTex.colorSpace = THREE.SRGBColorSpace;
+for (const s of [1, -1]) {
+  const b = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 1.6), new THREE.MeshBasicMaterial({ map: boardTex, fog: false }));
+  b.position.set(0, 2.7, s * 3.4); b.rotation.y = s > 0 ? Math.PI : 0; b.rotation.x = s > 0 ? 0.18 : -0.18;
+  if (s > 0) b.rotation.set(-0.18, Math.PI, 0, 'YXZ'); else b.rotation.set(-0.18, 0, 0, 'YXZ');
+  scene.add(b);
+}
+function drawBoard() {
+  const g = bctx, W = 1024;
+  g.fillStyle = '#0c1020'; g.fillRect(0, 0, W, 512);
+  g.strokeStyle = '#ffd23f'; g.lineWidth = 8; g.strokeRect(4, 4, W - 8, 504);
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  // names
+  g.font = 'bold 54px system-ui, sans-serif';
+  g.fillStyle = '#ff5a5a'; g.textAlign = 'left'; g.fillText('RED' + (me === 0 ? ' (YOU)' : ''), 40, 60);
+  g.fillStyle = '#5aa2ff'; g.textAlign = 'right'; g.fillText((me === 1 ? '(YOU) ' : '') + 'BLUE', W - 40, 60);
+  // health bars
+  const bar = (x, hp, col, flip) => {
+    g.fillStyle = '#242b45'; g.fillRect(x, 100, 400, 46);
+    const w = 400 * Math.max(0, hp) / 100;
+    g.fillStyle = col; g.fillRect(flip ? x + 400 - w : x, 100, w, 46);
+  };
+  bar(40, S.hp[0], '#d62828', false); bar(W - 440, S.hp[1], '#1d6fd6', true);
+  // round wins
+  for (let i = 0; i < 2; i++) for (let p = 0; p < 2; p++) {
+    g.beginPath(); g.arc(i === 0 ? 62 + p * 50 : W - 62 - p * 50, 185, 16, 0, 7);
+    g.fillStyle = p < S.w[i] ? '#ffd23f' : '#2b3555'; g.fill();
+  }
+  // centre
+  g.textAlign = 'center'; g.fillStyle = '#fff';
+  let big = '', small = '';
+  if (S.ph === 'wait') {
+    big = net.role === 'host' ? 'CODE  ' + net.code : (net.role === 'guest' ? 'CONNECTING' : 'VR BOXING');
+    small = net.role === 'host' ? 'Waiting for your opponent. Warm up on the dummy!' : (net.note || '');
+  } else if (S.ph === 'intro') { big = 'ROUND ' + S.rd; small = 'Get ready…  ' + Math.ceil(S.tm); }
+  else if (S.ph === 'fight') {
+    const t = Math.max(0, Math.ceil(S.tm)); big = Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); small = 'ROUND ' + S.rd + ' of ' + ROUNDS;
+  } else if (S.ph === 'rest') { big = S.msg; small = 'Back to your corners'; }
+  else if (S.ph === 'over') { big = S.msg; small = 'Pull a trigger for a rematch'; }
+  g.font = 'bold ' + (big.length > 14 ? 76 : 120) + 'px system-ui, sans-serif'; g.fillText(big, W / 2, 310);
+  g.font = '40px system-ui, sans-serif'; g.fillStyle = '#ffd23f'; g.fillText(small, W / 2, 430);
+  boardTex.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------- gloves and avatars
+function makeGlove(color) {
+  const g = new THREE.Group(), m = new THREE.MeshLambertMaterial({ color });
+  const fist = new THREE.Mesh(new THREE.SphereGeometry(GLOVE_R, 20, 14), m); fist.scale.set(1, 0.92, 1.2); g.add(fist);
+  const thumb = new THREE.Mesh(new THREE.SphereGeometry(0.035, 12, 10), m); thumb.position.set(0.06, 0, -0.01); thumb.scale.z = 1.5; g.add(thumb);
+  const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.055, 0.09, 14), new THREE.MeshLambertMaterial({ color: 0xffffff }));
+  cuff.rotation.x = Math.PI / 2; cuff.position.z = 0.11; g.add(cuff);
+  return g;
+}
+// my gloves (children of the rig, so they are in the same space as the headset)
+const myGloves = [0, 1].map(() => {
+  const o = makeGlove(RED); rig.add(o);
+  return { obj: o, pos: new THREE.Vector3(), prev: new THREE.Vector3(), vel: new THREE.Vector3(), inside: false, touching: false, cool: 0, blockedUntil: 0, punch: -1 };
+});
+// opponent
+const opp = { group: new THREE.Group(), has: false, seq: 0 };
+scene.add(opp.group);
+const skin = new THREE.MeshLambertMaterial({ color: 0xe0b08c });
+opp.head = new THREE.Group();
+opp.headMesh = new THREE.Mesh(new THREE.SphereGeometry(HEAD_R, 24, 18), skin); opp.head.add(opp.headMesh);
+opp.gear = new THREE.Mesh(new THREE.SphereGeometry(HEAD_R * 1.07, 24, 12, 0, Math.PI * 2, 0, Math.PI * 0.48), new THREE.MeshLambertMaterial({ color: BLUE }));
+opp.head.add(opp.gear);
+for (const x of [-0.04, 0.04]) {
+  const e = new THREE.Mesh(new THREE.SphereGeometry(0.014, 8, 8), new THREE.MeshBasicMaterial({ color: 0x111111 }));
+  e.position.set(x, 0.015, -HEAD_R * 0.96); opp.head.add(e);
+}
+opp.torsoMat = new THREE.MeshLambertMaterial({ color: BLUE });
+opp.torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.3, 6, 14), opp.torsoMat);
+opp.gloves = [makeGlove(BLUE), makeGlove(BLUE)];
+opp.arms = [0, 1].map(() => new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.045, 1, 10), skin));
+opp.group.add(opp.head, opp.torso, ...opp.gloves, ...opp.arms);
+opp.target = { h: [0, 1.6, -SPOT, 0, 1, 0, 0], l: [0, 0, 0, 0, 0, 0, 1], r: [0, 0, 0, 0, 0, 0, 1] };
+
+function setColours() {
+  const mine = me === 0 ? RED : BLUE, theirs = me === 0 ? BLUE : RED;
+  myGloves.forEach(g => g.obj.children.slice(0, 2).forEach(m => m.material.color.set(mine)));
+  opp.gloves.forEach(g => g.children.slice(0, 2).forEach(m => m.material.color.set(theirs)));
+  opp.torsoMat.color.set(theirs); opp.gear.material.color.set(theirs);
+}
+
+// hit flash on my view
+const vignette = new THREE.Mesh(new THREE.SphereGeometry(0.25, 16, 12),
+  new THREE.MeshBasicMaterial({ color: 0xff0000, side: THREE.BackSide, transparent: true, opacity: 0, depthTest: false, depthWrite: false, fog: false }));
+vignette.renderOrder = 999; camera.add(vignette);
+
+// impact sparks
+const sparks = Array.from({ length: 8 }, () => {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(0.05, 10, 8), new THREE.MeshBasicMaterial({ color: 0xffe066, transparent: true, opacity: 0, depthWrite: false }));
+  m.visible = false; scene.add(m); return { m, life: 0 };
+});
+function spark(p, color) {
+  const s = sparks.find(s => s.life <= 0) || sparks[0];
+  s.m.position.copy(p); s.m.material.color.set(color); s.life = 0.25; s.m.visible = true;
+}
+
+// ---------------------------------------------------------------- sound
+let actx = null;
+function audio() { if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)(); if (actx.state === 'suspended') actx.resume(); return actx; }
+function thud(vol = 1, pitch = 1) {
+  if (!actx) return; const t = actx.currentTime;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.frequency.setValueAtTime(190 * pitch, t); o.frequency.exponentialRampToValueAtTime(45 * pitch, t + 0.14);
+  g.gain.setValueAtTime(0.7 * vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+  o.connect(g).connect(actx.destination); o.start(t); o.stop(t + 0.22);
+  const len = actx.sampleRate * 0.08, buf = actx.createBuffer(1, len, actx.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const n = actx.createBufferSource(), ng = actx.createGain(), f = actx.createBiquadFilter();
+  f.type = 'lowpass'; f.frequency.value = 1800 * pitch; ng.gain.value = 0.5 * vol;
+  n.buffer = buf; n.connect(f).connect(ng).connect(actx.destination); n.start(t);
+}
+function bell(times = 1) {
+  if (!actx) return;
+  for (let k = 0; k < times; k++) for (const f of [820, 1240, 1650]) {
+    const t = actx.currentTime + k * 0.32, o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = f; g.gain.setValueAtTime(0.22, t); g.gain.exponentialRampToValueAtTime(0.001, t + 1.2);
+    o.connect(g).connect(actx.destination); o.start(t); o.stop(t + 1.25);
+  }
+}
+function haptic(strength, ms, hand) {
+  const s = renderer.xr.getSession(); if (!s) return;
+  for (const src of s.inputSources) {
+    if (hand && src.handedness !== hand) continue;
+    try { src.gamepad?.hapticActuators?.[0]?.pulse(strength, ms); } catch (e) {}
+  }
+}
+
+// ---------------------------------------------------------------- game state
+let me = 0;                                  // 0 = red (host), 1 = blue (guest)
+let S = { ph: 'wait', rd: 1, tm: 0, hp: [100, 100], w: [0, 0], msg: '' };
+let lastPhase = 'wait', overAt = 0;
+const net = { role: null, code: '', peer: null, conn: null, connected: false, note: '', mic: null, seq: 0, lastSend: 0, lastState: 0 };
+
+function startRound(rd) { S.rd = rd; S.hp = [100, 100]; S.ph = 'intro'; S.tm = INTRO_TIME; S.msg = ''; pushState(); }
+function startMatch() { S.w = [0, 0]; startRound(1); }
+function endRound() {
+  const ko = Math.min(S.hp[0], S.hp[1]) <= 0;
+  const win = S.hp[0] > S.hp[1] ? 0 : S.hp[1] > S.hp[0] ? 1 : -1;
+  if (win >= 0) S.w[win]++;
+  S.msg = win < 0 ? 'ROUND DRAWN' : (ko ? 'KNOCKOUT!  ' : '') + (win === 0 ? 'RED' : 'BLUE') + ' WINS ROUND';
+  S.ph = 'rest'; S.tm = REST_TIME; pushState();
+}
+function afterRest() {
+  if (S.w[0] === 2 || S.w[1] === 2 || S.rd >= ROUNDS) {
+    S.msg = S.w[0] > S.w[1] ? 'RED WINS!' : S.w[1] > S.w[0] ? 'BLUE WINS!' : 'DRAW';
+    S.ph = 'over'; pushState();
+  } else startRound(S.rd + 1);
+}
+function hostTick(dt) {
+  if (!net.connected) { if (S.ph !== 'wait') { S = { ph: 'wait', rd: 1, tm: 0, hp: [100, 100], w: [0, 0], msg: '' }; } return; }
+  S.tm -= dt;
+  if (S.ph === 'wait') startMatch();
+  else if (S.ph === 'intro') { if (S.tm <= 0) { S.ph = 'fight'; S.tm = ROUND_TIME; pushState(); } }
+  else if (S.ph === 'fight') { if (S.tm <= 0 || S.hp[0] <= 0 || S.hp[1] <= 0) endRound(); }
+  else if (S.ph === 'rest') { if (S.tm <= 0) afterRest(); }
+}
+function pushState() { if (net.role === 'host' && net.connected) send({ t: 's', s: S }); }
+function onPhaseChange(from, to) {
+  if (to === 'intro') recentre();
+  if (to === 'fight') bell(1);
+  if (to === 'rest') bell(2);
+  if (to === 'over') { bell(3); overAt = performance.now(); }
+}
+function requestRematch() {
+  if (S.ph !== 'over' || performance.now() - overAt < 2000) return;
+  if (net.role === 'host') startMatch(); else send({ t: 'r' });
+}
+
+// put the player on their mark, facing the opponent
+function recentre() {
+  const z = me === 0 ? SPOT : -SPOT, face = me === 0 ? 0 : Math.PI;
+  if (renderer.xr.isPresenting) {
+    const e = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+    rig.rotation.y = face - e.y;
+    const p = new THREE.Vector3(camera.position.x, 0, camera.position.z).applyAxisAngle(Y, rig.rotation.y);
+    rig.position.set(-p.x, 0, z - p.z);
+  } else { rig.rotation.y = face; rig.position.set(0, 0, z); }
+}
+
+// ---------------------------------------------------------------- networking
+function send(m) { if (net.conn && net.conn.open) net.conn.send(m); }
+function setStatus(t) { $('status').textContent = t; net.note = t; }
+const r3 = v => Math.round(v * 1000) / 1000;
+const _v = new THREE.Vector3(), _q = new THREE.Quaternion();
+function enc(o) { o.getWorldPosition(_v); o.getWorldQuaternion(_q); return [r3(_v.x), r3(_v.y), r3(_v.z), r3(_q.x), r3(_q.y), r3(_q.z), r3(_q.w)]; }
+
+function onData(m) {
+  if (!m || !m.t) return;
+  if (m.t === 'p') { if (m.n > opp.seq) { opp.seq = m.n; opp.target = m; opp.has = true; } }
+  else if (m.t === 's' && net.role === 'guest') S = m.s;
+  else if (m.t === 'h') {                       // I got hit
+    if (net.role === 'host' && S.ph === 'fight') S.hp[0] = Math.max(0, S.hp[0] - Math.min(20, Math.max(0, +m.d || 0)));
+    vignette.material.opacity = Math.min(0.75, 0.25 + m.d / 25);
+    thud(1, 0.7); haptic(1, 120);
+  }
+  else if (m.t === 'b') { thud(0.5, 1.8); haptic(0.4, 40); }
+  else if (m.t === 'r' && net.role === 'host') { overAt = 0; if (S.ph === 'over') startMatch(); }
+}
+function attach(conn) {
+  net.conn = conn;
+  conn.on('open', () => {
+    net.connected = true; opp.seq = 0; opp.has = false;
+    setStatus('Opponent connected!');
+    if (net.role === 'guest') { const call = net.peer.call(PREFIX + net.code, net.mic || silentStream()); call.on('stream', playRemote); }
+  });
+  conn.on('data', onData);
+  const gone = () => {
+    if (net.conn !== conn) return;
+    net.connected = false; net.conn = null; opp.has = false;
+    setStatus('Opponent left the match.');
+    if (net.role === 'guest') S = { ph: 'wait', rd: 1, tm: 0, hp: [100, 100], w: [0, 0], msg: '' };
+  };
+  conn.on('close', gone); conn.on('error', gone);
+}
+function playRemote(stream) { const a = $('remoteAudio'); a.srcObject = stream; a.play().catch(() => {}); }
+function silentStream() { return audio().createMediaStreamDestination().stream; }
+async function getMic() {
+  if (!$('voice').checked || !navigator.mediaDevices) return null;
+  try { return await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); } catch (e) { return null; }
+}
+function newCode() { const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; return Array.from({ length: 4 }, () => a[Math.floor(Math.random() * a.length)]).join(''); }
+
+async function createMatch() {
+  audio(); $('btnCreate').disabled = $('btnJoin').disabled = true; setStatus('Setting up…');
+  net.mic = await getMic();
+  me = 0; net.role = 'host'; setColours(); recentre();
+  const open = () => {
+    net.code = newCode();
+    const peer = net.peer = new Peer(PREFIX + net.code);
+    peer.on('open', () => showRoom(true));
+    peer.on('connection', c => { if (net.connected) { c.close(); return; } attach(c); });
+    peer.on('call', call => { call.answer(net.mic || silentStream()); call.on('stream', playRemote); });
+    peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) {} });
+    peer.on('error', e => {
+      if (e.type === 'unavailable-id') { peer.destroy(); open(); }
+      else if (!net.connected) setStatus('Connection problem (' + e.type + '). Check the internet and try again.');
+    });
+  };
+  open();
+}
+async function joinMatch(code) {
+  code = (code || '').toUpperCase().replace(/[^A-Z]/g, '');
+  if (code.length !== 4) { setStatus('Type the 4-letter code first.'); return; }
+  audio(); $('btnCreate').disabled = $('btnJoin').disabled = true; setStatus('Connecting…');
+  net.mic = await getMic();
+  me = 1; net.role = 'guest'; net.code = code; setColours(); recentre();
+  const peer = net.peer = new Peer();
+  peer.on('open', () => { attach(peer.connect(PREFIX + code, { reliable: false, serialization: 'json' })); showRoom(false); });
+  peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) {} });
+  peer.on('error', e => {
+    if (e.type === 'peer-unavailable') { setStatus('No match found with code ' + code + '.'); leave(true); }
+    else if (!net.connected) setStatus('Connection problem (' + e.type + ').');
+  });
+}
+function showRoom(host) {
+  $('stepStart').classList.add('hidden'); $('stepRoom').classList.remove('hidden');
+  $('code').textContent = net.code;
+  $('roomIntro').textContent = host ? 'Give this code to your opponent:' : 'Joining match:';
+  const url = location.origin + location.pathname + '?room=' + net.code;
+  $('link').textContent = host ? 'Or send this link: ' + url : '';
+  if (host) setStatus('Waiting for your opponent…');
+}
+function leave(keepStatus) {
+  try { net.peer && net.peer.destroy(); } catch (e) {}
+  net.mic && net.mic.getTracks().forEach(t => t.stop());
+  Object.assign(net, { role: null, code: '', peer: null, conn: null, connected: false, mic: null });
+  S = { ph: 'wait', rd: 1, tm: 0, hp: [100, 100], w: [0, 0], msg: '' }; opp.has = false;
+  $('stepRoom').classList.add('hidden'); $('stepStart').classList.remove('hidden');
+  $('btnCreate').disabled = $('btnJoin').disabled = false;
+  if (!keepStatus) setStatus('');
+}
+
+// ---------------------------------------------------------------- lobby buttons / entering VR
+let xrSupported = false, playing = false;
+navigator.xr?.isSessionSupported('immersive-vr').then(ok => { xrSupported = ok; $('btnEnter').textContent = ok ? 'Enter the ring (VR)' : 'Play on this screen'; }).catch(() => {});
+if (!navigator.xr) $('btnEnter').textContent = 'Play on this screen';
+
+$('btnCreate').onclick = createMatch;
+$('btnJoin').onclick = () => joinMatch($('joinCode').value);
+$('btnBack').onclick = () => leave();
+$('btnEnter').onclick = async () => {
+  audio();
+  if (xrSupported) {
+    try {
+      const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
+      await renderer.xr.setSession(session);
+      playing = true; $('lobby').classList.add('hidden');
+      session.addEventListener('end', () => { playing = false; $('lobby').classList.remove('hidden'); recentre(); });
+      setTimeout(recentre, 600);
+    } catch (e) { setStatus('Could not start VR: ' + e.message); }
+  } else { playing = true; $('lobby').classList.add('hidden'); $('help').classList.remove('hidden'); recentre(); }
+};
+const roomParam = new URLSearchParams(location.search).get('room');
+if (roomParam) $('joinCode').value = roomParam.toUpperCase().slice(0, 4);
+
+// ---------------------------------------------------------------- input
+const grips = [0, 1].map(i => {
+  const g = renderer.xr.getControllerGrip(i); g.userData.hand = null;
+  g.addEventListener('connected', e => { g.userData.hand = e.data.handedness; });
+  g.addEventListener('disconnected', () => { g.userData.hand = null; });
+  return g;
+});
+const desk = { yaw: 0, pitch: 0, lean: 0, keys: {} };
+addEventListener('mousemove', e => { desk.yaw = -(e.clientX / innerWidth - 0.5) * 1.4; desk.pitch = -(e.clientY / innerHeight - 0.5) * 0.9; });
+function punch(i) { if (playing && myGloves[i].punch < 0) myGloves[i].punch = 0; }
+renderer.domElement.addEventListener('mousedown', e => { punch(e.button === 2 ? 1 : 0); if (S.ph === 'over') requestRematch(); });
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase(); desk.keys[k] = true;
+  if (!playing || e.target.tagName === 'INPUT') return;
+  if (k === 'f') punch(0); if (k === 'j') punch(1); if (k === 'r') requestRematch();
+  if (k === 'escape' && !renderer.xr.isPresenting) { playing = false; $('lobby').classList.remove('hidden'); $('help').classList.add('hidden'); }
+});
+addEventListener('keyup', e => { desk.keys[e.key.toLowerCase()] = false; });
+
+function updateLocalPose(dt) {
+  if (renderer.xr.isPresenting) {
+    for (const g of grips) {
+      const i = g.userData.hand === 'left' ? 0 : g.userData.hand === 'right' ? 1 : -1;
+      if (i < 0) continue;
+      myGloves[i].obj.position.copy(g.position); myGloves[i].obj.quaternion.copy(g.quaternion);
+      myGloves[i].obj.translateZ(-0.03);
+    }
+    const s = renderer.xr.getSession();
+    if (S.ph === 'over' && s) for (const src of s.inputSources) if (src.gamepad?.buttons[0]?.pressed) requestRematch();
+  } else {
+    const want = (desk.keys['d'] ? 0.28 : 0) - (desk.keys['a'] ? 0.28 : 0);
+    desk.lean += (want - desk.lean) * Math.min(1, dt * 10);
+    camera.position.set(desk.lean, 1.6 - Math.abs(desk.lean) * 0.25, 0);
+    camera.rotation.set(desk.pitch, desk.yaw, 0, 'YXZ');
+    const dir = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
+    myGloves.forEach((g, i) => {
+      let ext = 0;
+      if (g.punch >= 0) { g.punch += dt / 0.32; if (g.punch >= 1) g.punch = -1; else ext = g.punch < 0.35 ? g.punch / 0.35 : 1 - (g.punch - 0.35) / 0.65; }
+      const guard = new THREE.Vector3(i === 0 ? -0.17 : 0.17, -0.24, -0.3).applyAxisAngle(Y, desk.yaw).add(camera.position);
+      const reach = camera.position.clone().addScaledVector(dir, 1.0).add(new THREE.Vector3(0, -0.04, 0));
+      g.obj.position.lerpVectors(guard, reach, ext);
+      g.obj.rotation.set(desk.pitch * ext, desk.yaw, 0, 'YXZ');
+    });
+  }
+  rig.updateMatrixWorld(true);
+}
+
+// ---------------------------------------------------------------- opponent pose
+const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpQ = new THREE.Quaternion();
+function applyPose(obj, a, k) {
+  tmpA.set(a[0], a[1], a[2]); tmpQ.set(a[3], a[4], a[5], a[6]);
+  if (obj.position.distanceToSquared(tmpA) > 4) { obj.position.copy(tmpA); obj.quaternion.copy(tmpQ); }
+  else { obj.position.lerp(tmpA, k); obj.quaternion.slerp(tmpQ, k); }
+}
+function updateOpponent(dt, time) {
+  if (!(net.connected && opp.has)) {
+    // practice dummy on the other side of the ring centre
+    const s = me === 0 ? -1 : 1, z = s * SPOT, sway = Math.sin(time * 1.3) * 0.07, bob = Math.sin(time * 2.1) * 0.02;
+    const q = me === 0 ? [0, 1, 0, 0] : [0, 0, 0, 1];   // face the player
+    opp.target = { h: [sway, 1.6 + bob, z, ...q], l: [sway + s * 0.17, 1.28 + bob, z - s * 0.27, ...q], r: [sway - s * 0.17, 1.28 + bob, z - s * 0.27, ...q] };
+  }
+  const k = 1 - Math.exp(-dt * 22), t = opp.target;
+  applyPose(opp.head, t.h, k); applyPose(opp.gloves[0], t.l, k); applyPose(opp.gloves[1], t.r, k);
+  const hp = opp.head.position, e = new THREE.Euler().setFromQuaternion(opp.head.quaternion, 'YXZ');
+  opp.torso.position.set(hp.x, hp.y - 0.47, hp.z); opp.torso.rotation.y = e.y;
+  const right = tmpB.set(1, 0, 0).applyAxisAngle(Y, e.y);
+  opp.arms.forEach((arm, i) => {
+    const sh = tmpA.copy(hp).addScaledVector(right, i === 0 ? -0.2 : 0.2); sh.y -= 0.27;
+    const gp = opp.gloves[i].position, d = gp.clone().sub(sh), len = Math.max(0.05, d.length());
+    arm.position.copy(sh).addScaledVector(d, 0.5); arm.scale.set(1, len, 1);
+    arm.quaternion.setFromUnitVectors(Y, d.divideScalar(len));
+  });
+  const c = opp.headMesh.material.emissive; c.multiplyScalar(Math.max(0, 1 - dt * 8));
+}
+
+// ---------------------------------------------------------------- punching
+function distToSegment(p, a, b) {
+  const ab = tmpB.copy(b).sub(a), t = THREE.MathUtils.clamp(tmpA.copy(p).sub(a).dot(ab) / ab.lengthSq(), 0, 1);
+  return tmpA.copy(a).addScaledVector(ab, t).distanceTo(p);
+}
+const segTop = new THREE.Vector3(), segBot = new THREE.Vector3(), toTarget = new THREE.Vector3();
+function updatePunches(dt, now) {
+  const hp = opp.head.position;
+  segTop.set(hp.x, hp.y - 0.3, hp.z); segBot.set(hp.x, hp.y - 0.62, hp.z);
+  myGloves.forEach((g, i) => {
+    g.obj.getWorldPosition(g.pos);
+    if (dt > 0) { tmpA.copy(g.pos).sub(g.prev).divideScalar(dt); g.vel.lerp(tmpA, 0.6); }
+    g.prev.copy(g.pos);
+    const speed = g.vel.length();
+    // blocked by one of their gloves?
+    const touch = opp.gloves.some(og => og.position.distanceTo(g.pos) < GLOVE_R * 2 + 0.02);
+    if (touch && !g.touching) {
+      g.blockedUntil = now + 300;
+      if (speed > 1.0) { thud(0.5, 1.8); haptic(0.4, 40, i === 0 ? 'left' : 'right'); spark(g.pos, 0xffffff); send({ t: 'b' }); }
+    }
+    g.touching = touch;
+    let zone = null;
+    if (g.pos.distanceTo(hp) < HEAD_R + GLOVE_R) zone = 'head';
+    else if (distToSegment(g.pos, segTop, segBot) < TORSO_R + GLOVE_R) zone = 'body';
+    if (zone && !g.inside && speed > 1.2 && now > g.blockedUntil && now > g.cool) {
+      toTarget.copy(zone === 'head' ? hp : opp.torso.position).sub(g.pos);
+      if (toTarget.dot(g.vel) > 0) {
+        g.cool = now + 280;
+        let dmg = THREE.MathUtils.clamp(3 + speed * 2.5, 4, 18); if (zone === 'body') dmg *= 0.6;
+        dmg = Math.round(dmg);
+        thud(Math.min(1, 0.5 + speed / 8), 1); haptic(Math.min(1, 0.4 + speed / 8), 70, i === 0 ? 'left' : 'right');
+        spark(g.pos, zone === 'head' ? 0xffe066 : 0xff9a3c);
+        if (zone === 'head') opp.headMesh.material.emissive.setRGB(0.9, 0.2, 0.2);
+        if (net.connected) {
+          send({ t: 'h', z: zone, d: dmg });
+          if (net.role === 'host' && S.ph === 'fight') S.hp[1] = Math.max(0, S.hp[1] - dmg);
+        }
+      }
+    }
+    g.inside = !!zone;
+  });
+}
+
+// ---------------------------------------------------------------- main loop
+const clock = new THREE.Clock(); let lastFrame = 0, boardKey = '';
+function step() {
+  const dt = Math.min(0.35, clock.getDelta()), now = performance.now(), time = now / 1000;
+  lastFrame = now;
+  updateLocalPose(dt);
+  updateOpponent(dt, time);
+  updatePunches(dt, now);
+  if (net.role === 'host') hostTick(dt);
+  if (S.ph !== lastPhase) { onPhaseChange(lastPhase, S.ph); lastPhase = S.ph; }
+  // network
+  if (net.connected && now - net.lastSend > 33) {
+    net.lastSend = now;
+    send({ t: 'p', n: ++net.seq, h: enc(camera), l: enc(myGloves[0].obj), r: enc(myGloves[1].obj) });
+    if (net.role === 'host' && now - net.lastState > 100) { net.lastState = now; send({ t: 's', s: S }); }
+  }
+  // effects
+  vignette.material.opacity = Math.max(0, vignette.material.opacity - dt * 1.6);
+  for (const s of sparks) if (s.life > 0) {
+    s.life -= dt; const k = 1 - s.life / 0.25; s.m.scale.setScalar(1 + k * 3); s.m.material.opacity = 1 - k;
+    if (s.life <= 0) s.m.visible = false;
+  }
+  const key = [S.ph, S.rd, Math.ceil(S.tm), S.hp, S.w, S.msg, net.role, net.code, net.note, me].join('|');
+  if (key !== boardKey) { boardKey = key; drawBoard(); }
+}
+renderer.setAnimationLoop(() => { step(); renderer.render(scene, camera); });
+// keep the match clock and network alive if the page stops drawing (tab in the background)
+setInterval(() => { if (performance.now() - lastFrame > 300) step(); }, 250);
+
+setColours(); recentre(); drawBoard();
+window.__game = { get S() { return S; }, net, punch, opp, myGloves, get playing() { return playing; } };
+</script>
+</body>
+</html>
